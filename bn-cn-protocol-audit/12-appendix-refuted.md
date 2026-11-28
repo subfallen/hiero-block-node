@@ -1,0 +1,7 @@
+## Appendix: findings raised and refuted during verification
+
+These findings were raised by an auditor, then checked against the code by a verifier and found not to hold. They are listed to document what was examined and found sound.
+
+| ID | Title | Why it was refuted |
+|----|-------|--------------------|
+| cn-block-production-8 | A self-ISS node keeps producing and streaming unprovable blocks; nothing fences its block stream | The premise that a self-ISS does not reach `CATASTROPHIC_FAILURE` under default config is false: the status monitor consumes the same ISS notification and submits `CatastrophicFailureAction` for `SELF_ISS` with no config gate (`CN:platform-sdk/consensus-status-monitor/src/main/java/org/hiero/consensus/status/monitor/internal/DefaultPlatformMonitor.java:31,121-127`, wired at `ConsensusLayerWiring.java:233-237`). On that status the app calls `notifyFatalEvent()` and shuts down the block node connection manager (`CN:hedera-node/hedera-app/src/main/java/com/hedera/node/app/Hedera.java:776-806`), after which `startRoundInternal` opens no new block (`BlockStreamManagerImpl.java:676-680`). Residual: a few unprovable blocks may be streamed in the bounded window between divergence and the `SELF_ISS` notification, which the BN's generic stall timeout/resend covers (`BN:block-node/stream-publisher/src/main/java/org/hiero/block/node/stream/publisher/LiveStreamPublisherManager.java:836-864`); whether `blockNodeConnectionManager().shutdown()` sends an explicit EndStream was not traced. |
