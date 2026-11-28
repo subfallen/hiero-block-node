@@ -68,6 +68,8 @@ import org.hiero.block.node.spi.blockmessaging.PublisherStatusUpdateNotification
 import org.hiero.block.node.spi.blockmessaging.PublisherStatusUpdateNotification.UpdateType;
 import org.hiero.block.node.spi.blockmessaging.VerificationNotification;
 import org.hiero.block.node.spi.blockmessaging.VerificationNotification.FailureInfo;
+import org.hiero.block.node.spi.historicalblocks.BlockRangeSet;
+import org.hiero.block.node.spi.historicalblocks.HistoricalBlockFacility;
 import org.hiero.block.node.spi.threading.ThreadPoolManager;
 import org.hiero.metrics.LongCounter;
 import org.hiero.metrics.LongGauge;
@@ -158,7 +160,18 @@ public final class LiveStreamPublisherManager implements StreamPublisherManager 
     /// run of blocks costs almost nothing. Entries are dropped once acknowledged, or when they
     /// fall more than {@link #staleResendPruneBuffer} behind.
     private final ConcurrentBlockRangeSet persistedAheadOfAck;
+    /// Blocks a publisher is re-sending right now, mapped to the newest block any publisher had
+    /// started when the resend was accepted. Resend-stall detection measures from that value.
     private final ConcurrentSkipListMap<Long, Long> activeResendBlocks;
+    /// Blocks this node received from a publisher, does not hold, and has stopped tracking in any
+    /// other collection because a reset cleared them: the block whose storage or verification
+    /// failure caused the reset, and blocks that were awaiting or undergoing a resend at that
+    /// moment. An acknowledgement covers every earlier block, so no block at or above the lowest
+    /// entry may be acknowledged, and a reset never sets the next unstreamed block above the
+    /// lowest entry. An entry is removed when the block is stored by any source, or when it
+    /// falls more than {@link #staleResendPruneBuffer} behind a stored block, at which point
+    /// the gap is left to backfill.
+    private final ConcurrentSkipListSet<Long> blocksKnownMissing;
     /// Flow state per handler ID; created in addHandler, removed in removeHandler.
     private final ConcurrentSkipListMap<Long, HandlerFlowState> handlerFlowState;
     /// The latest acknowledged block together with its root hash, replaced as one value so a
@@ -203,6 +216,7 @@ public final class LiveStreamPublisherManager implements StreamPublisherManager 
         blocksToResend = new ConcurrentSkipListSet<>();
         persistedAheadOfAck = new ConcurrentBlockRangeSet();
         activeResendBlocks = new ConcurrentSkipListMap<>();
+        blocksKnownMissing = new ConcurrentSkipListSet<>();
         activeStreamHandlerByBlock = new ConcurrentSkipListMap<>();
         handlerFlowState = new ConcurrentSkipListMap<>();
         latestAckedBlock = new AtomicReference<>(AckedBlock.NONE);
@@ -603,6 +617,11 @@ public final class LiveStreamPublisherManager implements StreamPublisherManager 
                 // block they may no longer hold. Only the exact block is removed; persisting a
                 // block says nothing about the blocks before it.
                 blocksToResend.remove(blockNumber);
+                // The same holds for a block recorded as missing by a reset. Some storage plugins
+                // report one success for a run of blocks, so also drop any entry the node holds
+                // by now.
+                blocksKnownMissing.remove(blockNumber);
+                forgetMissingBlocksNowStored();
                 if (blockNumber > lastPersistedBlockNumber.get()) {
                     // Drop stale resend entries that no publisher could realistically still
                     // supply. Without this, an entry left behind by a TOCTOU race between
@@ -643,7 +662,12 @@ public final class LiveStreamPublisherManager implements StreamPublisherManager 
                     // @todo We still need to work out a better way to handle this.
                     //    We might need to look for and add any gaps created by
                     //    this method call to the blocks to resend set.
-                    ensureNextGreaterThanPersisted(blockNumber);
+                    // The exception is a missing block that no publisher has offered again
+                    // since the reset: moving past it would answer its header with a skip, and
+                    // no publisher could ever supply it.
+                    if (!awaitsMissingBlock(blockNumber)) {
+                        ensureNextGreaterThanPersisted(blockNumber);
+                    }
                 }
             } else {
                 if (notification.blockSource() == BlockSource.PUBLISHER) {
@@ -653,6 +677,58 @@ public final class LiveStreamPublisherManager implements StreamPublisherManager 
                 }
             }
         }
+    }
+
+    /// Records that this node does not hold a block it received from a publisher, unless the
+    /// block is already stored by another source or is not managed by this node.
+    ///
+    /// As in [#scheduleResend], the check follows the add: [#handlePersisted] records a block as
+    /// stored before it removes the entry, so either that removal sees this entry or this check
+    /// sees the block stored.
+    ///
+    /// @param blockNumber the block that is missing
+    private void recordMissingBlock(final long blockNumber) {
+        if (blockNumber >= earliestManagedBlock) {
+            blocksKnownMissing.add(blockNumber);
+            if (persistedAheadOfAck.contains(blockNumber) || blockNumber <= lastPersistedBlockNumber.get()) {
+                blocksKnownMissing.remove(blockNumber);
+            }
+        }
+    }
+
+    /// Drops every entry of [#blocksKnownMissing] that a storage plugin reports as available.
+    private void forgetMissingBlocksNowStored() {
+        if (!blocksKnownMissing.isEmpty()) {
+            final HistoricalBlockFacility blockProvider = serverContext.historicalBlockProvider();
+            final BlockRangeSet available = blockProvider == null ? null : blockProvider.availableBlocks();
+            if (available != null) {
+                blocksKnownMissing.removeIf(available::contains);
+            }
+        }
+    }
+
+    /// @return the lowest block recorded as missing and not stored since, or
+    ///     [#UNKNOWN_BLOCK_NUMBER] if there is none
+    private long lowestMissingBlock() {
+        // Reading through an iterator avoids a separate emptiness check that could race with a
+        // concurrent removal.
+        final Iterator<Long> lowestFirst = blocksKnownMissing.iterator();
+        return lowestFirst.hasNext() ? lowestFirst.next() : UNKNOWN_BLOCK_NUMBER;
+    }
+
+    /// Checks whether a missing block, at or below the given stored block, has not been offered
+    /// again by any publisher since the reset that recorded it. While that is so the next
+    /// unstreamed block must stay at or below the missing block, so its header is accepted when
+    /// a publisher offers it.
+    ///
+    /// @param persistedBlock a block that was just stored
+    /// @return true if the next unstreamed block must not be moved past `persistedBlock`
+    private boolean awaitsMissingBlock(final long persistedBlock) {
+        final long nextUnstreamed = nextUnstreamedBlockNumber.get();
+        return nextUnstreamed <= persistedBlock
+                && !blocksKnownMissing
+                        .subSet(nextUnstreamed, true, persistedBlock, true)
+                        .isEmpty();
     }
 
     /// Made protected for testing purposes.
@@ -668,13 +744,28 @@ public final class LiveStreamPublisherManager implements StreamPublisherManager 
     /// This method does reset the flag in a finally block, however, to ensure
     /// that if an exception is thrown the flag is still cleared.
     ///
+    /// The collections cleared here are the only record of which blocks this node still needs,
+    /// so before clearing, every such block is copied to [#blocksKnownMissing]: the block the
+    /// failure is about, blocks awaiting or undergoing a resend, and blocks below the failed one
+    /// that are still being received. Blocks already handed to messaging can still be stored
+    /// after the reset; without this record the first of them would be acknowledged, which also
+    /// acknowledges every block before it. Publishers are then asked to restart at the lowest
+    /// missing block.
+    ///
     /// @param blockNumber the block number the failure is proximate to
     /// @param endStreamCode the end of stream code to send to every handler
     private void endAllHandlersAndClearTracking(final long blockNumber, final Code endStreamCode) {
         resetIsActive.compareAndSet(false, true);
         try {
-            nextUnstreamedBlockNumber.set(blockNumber);
-            publishExpectedBlock(blockNumber);
+            recordMissingBlock(blockNumber);
+            blocksToResend.forEach(this::recordMissingBlock);
+            activeResendBlocks.keySet().forEach(this::recordMissingBlock);
+            queueByBlockMap.headMap(blockNumber, false).keySet().forEach(this::recordMissingBlock);
+            final long lowestMissing = lowestMissingBlock();
+            final long restartBlock =
+                    lowestMissing == UNKNOWN_BLOCK_NUMBER ? blockNumber : Math.min(lowestMissing, blockNumber);
+            nextUnstreamedBlockNumber.set(restartBlock);
+            publishExpectedBlock(restartBlock);
             activeStreamHandlerByBlock.clear();
             Collection<PublisherHandler> handlersToClose = handlers.values();
             // Notify the handlers of the failure with the given code.
@@ -720,7 +811,9 @@ public final class LiveStreamPublisherManager implements StreamPublisherManager 
         final long activeResend = activeResendBlocks.isEmpty() ? defaultValue : activeResendBlocks.firstKey();
         final long scheduledResend = blocksToResend.isEmpty() ? defaultValue : blocksToResend.first();
         final long earliestResend = Math.min(activeResend, scheduledResend);
-        final long earliestKnownGap = Math.min(earliestInFlight, earliestResend);
+        final long lowestMissing = lowestMissingBlock();
+        final long earliestMissing = lowestMissing == UNKNOWN_BLOCK_NUMBER ? defaultValue : lowestMissing;
+        final long earliestKnownGap = Math.min(Math.min(earliestInFlight, earliestResend), earliestMissing);
         // Ensure we don't acknowledge blocks at or after the earliest block we
         // still have not persisted. Note, this is not perfect, it cannot account
         // for pre-existing gaps earlier than the last known persisted block.
@@ -1064,6 +1157,20 @@ public final class LiveStreamPublisherManager implements StreamPublisherManager 
         if (staleCutoff < 0) {
             return;
         }
+        // A block recorded as missing and this far behind is in the same position: no live
+        // publisher can supply it, so the gap is left to backfill and stops holding back
+        // acknowledgements.
+        final NavigableSet<Long> staleFailures = blocksKnownMissing.headSet(staleCutoff, true);
+        if (!staleFailures.isEmpty()) {
+            final List<Long> droppedFailures = new ArrayList<>(staleFailures);
+            staleFailures.clear();
+            LOGGER.log(
+                    WARNING,
+                    "Stopped waiting for missing blocks beyond the {0}-block buffer: dropped={1} (stored block {2}). These blocks can no longer be supplied by any live publisher and the gap is owned by backfill.",
+                    staleResendPruneBuffer,
+                    droppedFailures,
+                    proposedPersistedBlock);
+        }
         // headSet(toElement, true) is the inclusive prefix view; clearing it drops every
         // entry <= staleCutoff in one shot. The view is backed by the set, so
         // ConcurrentSkipListSet's weakly-consistent semantics apply.
@@ -1104,7 +1211,12 @@ public final class LiveStreamPublisherManager implements StreamPublisherManager 
                 // Track the block as actively resending so gap detection in correctForResendAndStreaming
                 // and stall detection in isResendingLive can see it. The set is cleared by endOfBlock /
                 // blockIsEnding on completion, and by handleVerification on failed re-verification.
-                activeResendBlocks.put(blockNumber, lastPersistedBlockNumber.get());
+                // The value is the newest block any publisher has started at this moment (the live
+                // tip). Resend-stall detection measures from it, so this publisher gets the same
+                // allowance as one streaming a new block. The acknowledged block number must not be
+                // used here: a pending resend holds it below this block while the tip moves on, so
+                // the very next completed block would look like a stall.
+                activeResendBlocks.put(blockNumber, Math.max(blockNumber, nextUnstreamedBlockNumber.get() - 1L));
                 return BlockAction.ACCEPT;
             } else {
                 return BlockAction.SKIP;
