@@ -3828,7 +3828,9 @@ class LiveStreamPublisherManagerTest {
             }
 
             /// A handler that wins RESEND(N) via the header path and then stops
-            /// streaming must be reclaimed. Once the live tip advances past
+            /// streaming must be reclaimed. The reference is the live tip at the
+            /// moment the resend was accepted, so the holder gets the same allowance
+            /// as a publisher streaming a new block. Once the live tip advances past
             /// (resendStartReference + K) via another handler's completions, the
             /// resend-stall branch of `checkForStalledHandlers` must send
             /// EndStream(TIMEOUT) to the stuck holder and shut it down. Without
@@ -3859,9 +3861,10 @@ class LiveStreamPublisherManagerTest {
                 // Handler 1 wins the RESEND(1) slot by sending only the header, then goes silent.
                 responsePipeline.clear();
                 sendHeaderOnly(publisherHandler, 1L);
-                // Handler 2 completes blocks 2 and 3. endOfBlock(3) fires the resend-stall
-                // branch: completedBlockNumber(3) > resendStartReference(-1) + K(3) = 2.
-                for (long block = 2L; block <= 3L; block++) {
+                // The resend was accepted while the live tip was block 1, so the reference is 1.
+                // Handler 2 completes blocks 2, 3 and 4: none is past reference(1) + K(3) = 4,
+                // so the holder must be left alone.
+                for (long block = 2L; block <= 4L; block++) {
                     final PublishStreamRequestUnparsed req = PublishStreamRequestUnparsed.newBuilder()
                             .blockItems(TestBlockBuilder.generateBlockWithNumber(block)
                                     .asItemSetUnparsed())
@@ -3869,6 +3872,14 @@ class LiveStreamPublisherManagerTest {
                     publisherHandler2.onNext(req);
                     endThisBlock(publisherHandler2, block);
                 }
+                assertThat(responsePipeline.getOnNextCalls())
+                        .as("resend holder must not be reclaimed while the tip is within K of where it started")
+                        .noneMatch(r -> r.response().kind() == PublishStreamResponse.ResponseOneOfType.END_STREAM);
+                // endOfBlock(5) fires the resend-stall branch: completedBlockNumber(5) > 4.
+                publisherHandler2.onNext(PublishStreamRequestUnparsed.newBuilder()
+                        .blockItems(TestBlockBuilder.generateBlockWithNumber(5L).asItemSetUnparsed())
+                        .build());
+                endThisBlock(publisherHandler2, 5L);
                 threadPoolManager.scheduledExecutor().executeSerially();
                 assertThat(responsePipeline.getOnNextCalls())
                         .as("handler 1 (stuck resend holder) must receive EndStream(TIMEOUT)")
@@ -3908,9 +3919,9 @@ class LiveStreamPublisherManagerTest {
                 // Start from a clean pipeline 2 so the only responses examined are
                 // the ones produced while blocks 2 and 3 stream.
                 responsePipeline2.clear();
-                // Handler 2 completes blocks 2 and 3. endOfBlock(3) fires the reclaim,
-                // then returns RESEND(1) to handler 2.
-                for (long block = 2L; block <= 3L; block++) {
+                // Handler 2 completes blocks 2 to 5. The resend was accepted at live tip 1, so
+                // endOfBlock(5) fires the reclaim (5 > 1 + K(3)), then returns RESEND(1) to handler 2.
+                for (long block = 2L; block <= 5L; block++) {
                     final PublishStreamRequestUnparsed req = PublishStreamRequestUnparsed.newBuilder()
                             .blockItems(TestBlockBuilder.generateBlockWithNumber(block)
                                     .asItemSetUnparsed())
