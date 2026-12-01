@@ -99,6 +99,8 @@ module PublishAckRetryModel {
   var resendStartTip: int -> int
   /// Highest block number for which EndOfBlock has ever been received.
   var highestCompletedTip: int
+  /// Ordered list of block numbers as each EndOfBlock completes (records true completion order).
+  var completionOrder: List[int]
   /// Highest Ack block number ever emitted to any connection.
   var globalHighestAckSent: int
   /// Contract violation latches (for temporal-style single-step checks).
@@ -265,6 +267,7 @@ module PublishAckRetryModel {
       latestSupplier' = Map(),
       resendStartTip' = Map(),
       highestCompletedTip' = BASE_BLOCK,
+      completionOrder' = [],
       globalHighestAckSent' = BASE_BLOCK,
       resendOfAckedViolated' = false,
       prematureResendTimeoutViolated' = false,
@@ -419,6 +422,7 @@ module PublishAckRetryModel {
         verified' = verified,
         latestSupplier' = latestSupplier,
         highestCompletedTip' = highestCompletedTip,
+    completionOrder' = completionOrder,
         resendOfAckedViolated' = resendOfAckedViolated,
         prematureResendTimeoutViolated' = prematureResendTimeoutViolated,
         wrongSupplierViolated' = wrongSupplierViolated,
@@ -508,6 +512,7 @@ module PublishAckRetryModel {
           pubs' = pubs.set(p, newPs),
           latestSupplier' = latestSupplier.put(n, cid),
           highestCompletedTip' = newTip,
+          completionOrder' = completionOrder.append(n),
           prematureResendTimeoutViolated' = (prematureResendTimeoutViolated or badResendEviction),
           resendOfAckedViolated' = (resendOfAckedViolated or badResendOfAcked),
           stored' = stored,
@@ -542,6 +547,7 @@ module PublishAckRetryModel {
     latestSupplier' = latestSupplier,
     resendStartTip' = resendStartTip,
     highestCompletedTip' = highestCompletedTip,
+    completionOrder' = completionOrder,
     globalHighestAckSent' = globalHighestAckSent,
     resendOfAckedViolated' = resendOfAckedViolated,
     prematureResendTimeoutViolated' = prematureResendTimeoutViolated,
@@ -572,6 +578,7 @@ module PublishAckRetryModel {
     latestSupplier' = latestSupplier,
     resendStartTip' = resendStartTip,
     highestCompletedTip' = highestCompletedTip,
+    completionOrder' = completionOrder,
     globalHighestAckSent' = globalHighestAckSent,
     resendOfAckedViolated' = resendOfAckedViolated,
     prematureResendTimeoutViolated' = prematureResendTimeoutViolated,
@@ -659,6 +666,7 @@ module PublishAckRetryModel {
     latestSupplier' = latestSupplier,
     resendStartTip' = resendStartTip,
     highestCompletedTip' = highestCompletedTip,
+    completionOrder' = completionOrder,
     globalHighestAckSent' = globalHighestAckSent,
     resendOfAckedViolated' = resendOfAckedViolated,
     prematureResendTimeoutViolated' = prematureResendTimeoutViolated,
@@ -735,6 +743,7 @@ module PublishAckRetryModel {
       latestSupplier' = latestSupplier,
       resendStartTip' = resendStartTip,
       highestCompletedTip' = highestCompletedTip,
+    completionOrder' = completionOrder,
       resendOfAckedViolated' = resendOfAckedViolated,
       wrongSupplierViolated' = wrongSupplierViolated,
       lastVerified' = lastVerified,
@@ -767,6 +776,7 @@ module PublishAckRetryModel {
     latestSupplier' = latestSupplier,
     resendStartTip' = resendStartTip,
     highestCompletedTip' = highestCompletedTip,
+    completionOrder' = completionOrder,
     globalHighestAckSent' = globalHighestAckSent,
     resendOfAckedViolated' = resendOfAckedViolated,
     prematureResendTimeoutViolated' = prematureResendTimeoutViolated,
@@ -812,6 +822,7 @@ module PublishAckRetryModel {
         latestSupplier' = latestSupplier,
         resendStartTip' = resendStartTip,
         highestCompletedTip' = highestCompletedTip,
+    completionOrder' = completionOrder,
         globalHighestAckSent' = globalHighestAckSent,
         resendOfAckedViolated' = resendOfAckedViolated,
         prematureResendTimeoutViolated' = prematureResendTimeoutViolated,
@@ -843,6 +854,7 @@ module PublishAckRetryModel {
     latestSupplier' = latestSupplier,
     resendStartTip' = resendStartTip,
     highestCompletedTip' = highestCompletedTip,
+    completionOrder' = completionOrder,
     globalHighestAckSent' = globalHighestAckSent,
     resendOfAckedViolated' = resendOfAckedViolated,
     prematureResendTimeoutViolated' = prematureResendTimeoutViolated,
@@ -890,6 +902,7 @@ module PublishAckRetryModel {
           latestSupplier' = latestSupplier,
           resendStartTip' = resendStartTip,
           highestCompletedTip' = highestCompletedTip,
+    completionOrder' = completionOrder,
           globalHighestAckSent' = globalHighestAckSent,
           resendOfAckedViolated' = resendOfAckedViolated,
           prematureResendTimeoutViolated' = prematureResendTimeoutViolated,
@@ -939,6 +952,7 @@ module PublishAckRetryModel {
         latestSupplier' = latestSupplier,
         resendStartTip' = resendStartTip,
         highestCompletedTip' = highestCompletedTip,
+    completionOrder' = completionOrder,
         globalHighestAckSent' = globalHighestAckSent,
         resendOfAckedViolated' = resendOfAckedViolated,
         prematureResendTimeoutViolated' = prematureResendTimeoutViolated,
@@ -1125,11 +1139,18 @@ module PublishAckRetryModel {
   }
   val NotSkipAndSettled = not(ReachedSkipAndSettled)
 
-  /// Out-of-order block completion witness: block BASE_BLOCK+2 finishes streaming before
-  /// block BASE_BLOCK+1 finishes, and both still settle cleanly with covering ACKs.
+  /// True when block BASE_BLOCK+2 completed (EndOfBlock) strictly before block BASE_BLOCK+1.
+  val Block10FinishedBeforeBlock9 = completionOrder.indices().exists(i =>
+    completionOrder[i] == BASE_BLOCK + 2
+      and not(completionOrder.indices().exists(j => j < i and completionOrder[j] == BASE_BLOCK + 1))
+  )
+
+  /// Out-of-order block completion witness: block BASE_BLOCK+2 genuinely finishes streaming
+  /// BEFORE block BASE_BLOCK+1 finishes (from distinct suppliers), and both settle cleanly
+  /// with covering ACKs.
   val ReachedBlock10BeforeBlock9Settled = and {
     AllBlocksStoredAndAcked,
-    highestCompletedTip >= BASE_BLOCK + 2,
+    Block10FinishedBeforeBlock9,
     conns.keys().exists(cid =>
       conns.get(cid).replies.indices().exists(i =>
         match conns.get(cid).replies[i] {

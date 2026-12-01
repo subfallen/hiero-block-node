@@ -54,8 +54,16 @@ final class PublishContractChecker {
         /// completed copy of the failed block.
         WRONG_SUPPLIER_TERMINATED,
         /// `SkipBlock(b)` did not match any block header offered by that publisher.
-        SKIP_BLOCK_MISMATCH
+        SKIP_BLOCK_MISMATCH,
+        /// A publisher expected to remain clean and connected was terminated with `EndOfStream`
+        /// (for example `EndOfStream(ERROR)` replacing a required covering ACK).
+        UNEXPECTED_STREAM_TERMINATION,
+        /// The Java forwarder delivered a block to messaging at a step other than its designated
+        /// `actForward` step in the trace.
+        FORWARD_ORDER_MISMATCH
     }
+
+    record ForwardedEvent(int stepIndex, long blockNumber) {}
 
     record ContractViolation(
             ViolationKind kind,
@@ -127,6 +135,8 @@ final class PublishContractChecker {
             List<String> executedSteps,
             Set<Long> verifiedBlocks,
             Set<Long> storedBlocks,
+            List<Long> completionOrder,
+            List<ForwardedEvent> observedForwards,
             Map<Long, String> connectionSummaries,
             boolean reachedSkip,
             boolean reachedResend,
@@ -164,6 +174,8 @@ final class PublishContractChecker {
                     .append('\n');
             sb.append("Verified set:  ").append(verifiedBlocks).append('\n');
             sb.append("Stored set:    ").append(storedBlocks).append('\n');
+            sb.append("Completions:   ").append(completionOrder).append('\n');
+            sb.append("Forwards:      ").append(observedForwards).append('\n');
             sb.append("Reached skip:  ")
                     .append(reachedSkip)
                     .append(", reached resend: ")
@@ -222,6 +234,8 @@ final class PublishContractChecker {
     private final int stallK;
     private final Set<Long> verifiedBlocks = new TreeSet<>();
     private final Set<Long> storedBlocks = new TreeSet<>();
+    private final List<Long> completionOrder = new ArrayList<>();
+    private final List<ForwardedEvent> observedForwards = new ArrayList<>();
     private final Map<Long, ConnectionRecord> connections = new LinkedHashMap<>();
     private final Map<Long, Long> latestSupplierByBlock = new LinkedHashMap<>();
     private final Map<Long, ResendAttempt> activeResendByBlock = new LinkedHashMap<>();
@@ -272,6 +286,7 @@ final class PublishContractChecker {
         if (conn != null) {
             conn.completedBlocks.add(blockNumber);
         }
+        completionOrder.add(blockNumber);
         latestSupplierByBlock.put(blockNumber, connectionId);
         if (blockNumber > highestCompletedTip) {
             highestCompletedTip = blockNumber;
@@ -280,6 +295,21 @@ final class PublishContractChecker {
         if (activeResend != null && activeResend.connectionId() == connectionId) {
             activeResendByBlock.remove(blockNumber);
         }
+    }
+
+    void recordBlockForwarded(final int stepIndex, final long blockNumber) {
+        observedForwards.add(new ForwardedEvent(stepIndex, blockNumber));
+    }
+
+    void recordForwardOrderMismatch(final int stepIndex, final long blockNumber, final String detail) {
+        violations.add(new ContractViolation(
+                ViolationKind.FORWARD_ORDER_MISMATCH,
+                stepIndex,
+                "bn-forwarder",
+                -1L,
+                blockNumber,
+                "unexpected forward of block " + blockNumber,
+                detail));
     }
 
     void recordVerified(final long blockNumber) {
@@ -471,17 +501,119 @@ final class PublishContractChecker {
     }
 
     /// Evaluates end-of-trace settlement obligations after test executors have drained.
-    ///
-    /// @param checkCoveringAck whether to enforce that healthy connected publishers received a
-    ///        covering ACK for the contiguous verified+stored prefix
-    /// @param checkUnsettledSkips whether to enforce that healthy connected publishers have no
-    ///        unsettled `SkipBlock` replies remaining
     ReplayReport finish(final boolean checkCoveringAck, final boolean checkUnsettledSkips) {
+        return finish(Set.of(), Set.of(), checkCoveringAck, checkUnsettledSkips);
+    }
+
+    /// Evaluates end-of-trace settlement obligations, explicitly verifying named publishers
+    /// expected to stay clean and receive a covering ACK (so an unexpected `EndOfStream(ERROR)`
+    /// cannot silently exempt a connection from covering-ACK checks).
+    ///
+    /// @param expectedCleanPublishers publishers expected to keep all connections open (no
+    ///        `EndOfStream`, no disconnect) and receive a covering ACK for `contiguousVerifiedStoredTip`
+    /// @param expectedSettledPublishers publishers expected to have an open latest connection that
+    ///        received a covering ACK for `contiguousVerifiedStoredTip` (allows earlier stall reconnects)
+    /// @param checkCoveringAck whether to also enforce covering ACKs on all other open participating
+    ///        connections
+    /// @param checkUnsettledSkips whether to enforce that open connections have no unsettled skips
+    ReplayReport finish(
+            final Set<String> expectedCleanPublishers,
+            final Set<String> expectedSettledPublishers,
+            final boolean checkCoveringAck,
+            final boolean checkUnsettledSkips) {
         final int finalStep = executedSteps.size();
         final long contiguousVerifiedStoredTip = computeContiguousVerifiedStoredTip();
 
+        // 1. Explicitly check every publisher expected to remain clean and connected.
+        for (final String pub : expectedCleanPublishers) {
+            final List<ConnectionRecord> pubConns = connections.values().stream()
+                    .filter(c -> pub.equals(c.publisher))
+                    .toList();
+            if (pubConns.isEmpty()) {
+                violations.add(new ContractViolation(
+                        ViolationKind.MISSING_REQUIRED_ACK,
+                        finalStep,
+                        pub,
+                        -1L,
+                        contiguousVerifiedStoredTip,
+                        "missing connection and BlockAcknowledgement(>=" + contiguousVerifiedStoredTip + ")",
+                        "Expected clean publisher " + pub + " never connected"));
+                continue;
+            }
+            for (final ConnectionRecord conn : pubConns) {
+                if (conn.endedWithEndOfStream) {
+                    violations.add(new ContractViolation(
+                            ViolationKind.UNEXPECTED_STREAM_TERMINATION,
+                            finalStep,
+                            pub,
+                            conn.connectionId,
+                            contiguousVerifiedStoredTip,
+                            "unexpected EndOfStream(" + conn.endOfStreamCode + ") on clean publisher",
+                            "Expected clean publisher " + pub + " (conn=" + conn.connectionId
+                                    + ") to remain open, but it received EndOfStream(" + conn.endOfStreamCode + ")"));
+                } else if (conn.clientDisconnected) {
+                    violations.add(new ContractViolation(
+                            ViolationKind.UNEXPECTED_STREAM_TERMINATION,
+                            finalStep,
+                            pub,
+                            conn.connectionId,
+                            contiguousVerifiedStoredTip,
+                            "unexpected disconnect on clean publisher",
+                            "Expected clean publisher " + pub + " (conn=" + conn.connectionId + ") to remain open"));
+                }
+                if (contiguousVerifiedStoredTip > baseBlock && conn.highestAckObserved < contiguousVerifiedStoredTip) {
+                    violations.add(new ContractViolation(
+                            ViolationKind.MISSING_REQUIRED_ACK,
+                            finalStep,
+                            pub,
+                            conn.connectionId,
+                            contiguousVerifiedStoredTip,
+                            "missing BlockAcknowledgement(>=" + contiguousVerifiedStoredTip + ")",
+                            "Expected clean publisher " + pub + " (conn=" + conn.connectionId
+                                    + ") only observed ACK through " + conn.highestAckObserved
+                                    + ", expected covering ACK >= " + contiguousVerifiedStoredTip
+                                    + " for contiguous verified+stored prefix"));
+                }
+            }
+        }
+
+        // 2. Check publishers expected to be settled on their latest connection (e.g. after stall+reconnect).
+        for (final String pub : expectedSettledPublishers) {
+            final List<ConnectionRecord> pubConns = connections.values().stream()
+                    .filter(c -> pub.equals(c.publisher))
+                    .toList();
+            final ConnectionRecord latest = pubConns.isEmpty() ? null : pubConns.getLast();
+            if (latest == null || !latest.isHealthyConnected()) {
+                violations.add(new ContractViolation(
+                        ViolationKind.MISSING_REQUIRED_ACK,
+                        finalStep,
+                        pub,
+                        latest == null ? -1L : latest.connectionId,
+                        contiguousVerifiedStoredTip,
+                        "missing open connection with BlockAcknowledgement(>=" + contiguousVerifiedStoredTip + ")",
+                        "Expected settled publisher " + pub + " to have an open latest connection"));
+            } else if (contiguousVerifiedStoredTip > baseBlock
+                    && latest.highestAckObserved < contiguousVerifiedStoredTip) {
+                violations.add(new ContractViolation(
+                        ViolationKind.MISSING_REQUIRED_ACK,
+                        finalStep,
+                        pub,
+                        latest.connectionId,
+                        contiguousVerifiedStoredTip,
+                        "missing BlockAcknowledgement(>=" + contiguousVerifiedStoredTip + ")",
+                        "Settled publisher " + pub + " (conn=" + latest.connectionId
+                                + ") only observed ACK through " + latest.highestAckObserved
+                                + ", expected covering ACK >= " + contiguousVerifiedStoredTip));
+            }
+        }
+
+        // 3. Check any remaining healthy connected participating connections.
         if (checkCoveringAck && contiguousVerifiedStoredTip > baseBlock) {
             for (final ConnectionRecord conn : connections.values()) {
+                if (expectedCleanPublishers.contains(conn.publisher)
+                        || expectedSettledPublishers.contains(conn.publisher)) {
+                    continue;
+                }
                 if (conn.isHealthyConnected()
                         && (!conn.completedBlocks.isEmpty() || !conn.offeredHeaders.isEmpty() || conn.sawSkip)) {
                     if (conn.highestAckObserved < contiguousVerifiedStoredTip) {
@@ -541,6 +673,8 @@ final class PublishContractChecker {
                 List.copyOf(executedSteps),
                 Collections.unmodifiableSet(new TreeSet<>(verifiedBlocks)),
                 Collections.unmodifiableSet(new TreeSet<>(storedBlocks)),
+                List.copyOf(completionOrder),
+                List.copyOf(observedForwards),
                 Collections.unmodifiableMap(summaries),
                 reachedSkip,
                 reachedResend,

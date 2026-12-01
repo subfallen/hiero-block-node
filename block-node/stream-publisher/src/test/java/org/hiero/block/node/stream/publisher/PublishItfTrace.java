@@ -21,15 +21,26 @@ import java.util.Objects;
 final class PublishItfTrace {
 
     private final TraceMetadata metadata;
+    private final String metaStatus;
     private final List<Step> steps;
 
     PublishItfTrace(final TraceMetadata metadata, final List<Step> steps) {
+        this(metadata, "handwritten", steps);
+    }
+
+    PublishItfTrace(final TraceMetadata metadata, final String metaStatus, final List<Step> steps) {
         this.metadata = Objects.requireNonNull(metadata);
+        this.metaStatus = metaStatus != null ? metaStatus : "unknown";
         this.steps = List.copyOf(Objects.requireNonNull(steps));
     }
 
     TraceMetadata metadata() {
         return metadata;
+    }
+
+    /// Returns `#meta.status` from the ITF header (for example `"violation"` or `"ok"`).
+    String metaStatus() {
+        return metaStatus;
     }
 
     List<Step> steps() {
@@ -88,6 +99,14 @@ final class PublishItfTrace {
         if (!(rootObj instanceof Map<?, ?> root)) {
             throw new IllegalArgumentException("Expected top-level JSON object in ITF trace");
         }
+        String parsedMetaStatus = "unknown";
+        final Object metaObj = root.get("#meta");
+        if (metaObj instanceof Map<?, ?> metaMap) {
+            final String s = asString(metaMap.get("status"));
+            if (s != null) {
+                parsedMetaStatus = s;
+            }
+        }
         final Object statesObj = root.get("states");
         if (!(statesObj instanceof List<?> states)) {
             throw new IllegalArgumentException("Expected 'states' array in ITF trace");
@@ -105,7 +124,17 @@ final class PublishItfTrace {
             final String kind = extractSomeString(picks, "kind");
             parsedSteps.add(new Step(i, action, pub, blockNum != null ? blockNum : -1L, kind));
         }
-        return new PublishItfTrace(fallbackMetadata, parsedSteps);
+        return new PublishItfTrace(fallbackMetadata, parsedMetaStatus, parsedSteps);
+    }
+
+    /// Parses a manifest JSON file from a filesystem path.
+    static Map<String, TraceMetadata> loadManifestFromPath(final Path manifestPath) {
+        try {
+            final String json = Files.readString(manifestPath, StandardCharsets.UTF_8);
+            return parseManifest(json);
+        } catch (final IOException e) {
+            throw new IllegalStateException("Failed reading trace manifest " + manifestPath, e);
+        }
     }
 
     /// Parses the manifest JSON (`publish-model/traces/manifest.json`) mapping trace names to metadata.

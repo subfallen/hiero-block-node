@@ -10,9 +10,7 @@ tasks.withType<JavaCompile>().configureEach { options.compilerArgs.add("-Xlint:-
 tasks.withType<Test>().configureEach {
     listOf(
             "publishModel.traceDir",
-            "publishModel.modelRevision",
-            "publishModel.quintVersion",
-            "publishModel.seed",
+            "publishModel.characterizeBaselineDefects",
         )
         .forEach { prop ->
             providers.systemProperty(prop).orNull?.let { value -> systemProperty(prop, value) }
