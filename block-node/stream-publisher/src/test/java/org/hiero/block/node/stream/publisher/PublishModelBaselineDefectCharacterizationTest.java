@@ -111,19 +111,27 @@ class PublishModelBaselineDefectCharacterizationTest {
 
     @Test
     @DisplayName(
-            "D4 (quiescent-boundary characterization): SkipBlock(9) stays unsettled when no further block completes")
+            "D4 (quiescent-boundary characterization): pubB's SkipBlock(10) stays unsettled while block 9 awaits resend")
     void d4_unsettledSkipAtQuiescentTrafficBoundary() {
-        // Establishes that because ResendBlock is only emitted inside endOfBlock(), a healthy
-        // skipped publisher receives neither Ack(>=9) nor ResendBlock(9) if traffic stops at the
-        // schedule boundary (e.g. under CN backpressure or at the end of a burst). Under continued
-        // traffic, completing block 11 does return ResendBlock(9) (see PublishModelReplayTest).
+        // In defect_d4_unsettled_skip.itf.json, pubB completes block 9, pubA wins block 10,
+        // pubB receives SkipBlock(10), and block 9 then fails verification with CANCELLED
+        // (scheduling block 9 for resend). At the schedule's quiescent boundary (no further
+        // endOfBlock()), block 9 is still awaiting resend and pubB's SkipBlock(10) remains
+        // unsettled with neither Ack(>=10) nor ResendBlock(10). See PublishModelReplayTest for a
+        // separate handwritten continued-traffic example where pubB skips 9 and block 11 settles it.
         final PublishItfTrace trace = loadTrace("defect_d4_unsettled_skip.itf.json");
         assertThat(trace.metaStatus()).isEqualTo("violation");
 
         final ReplayReport report = PublishModelReplayHarness.replay(trace, List.of("pubA", "pubB"), false, true);
-        assertThat(report.hasViolation(ViolationKind.UNSETTLED_SKIP))
-                .as("Expected UNSETTLED_SKIP at quiescent boundary on main:\n%s", report.formatReport())
-                .isTrue();
+        assertThat(report.violations())
+                .as(
+                        "Expected UNSETTLED_SKIP for pubB block 10 at quiescent boundary on main:\n%s",
+                        report.formatReport())
+                .anySatisfy(v -> {
+                    assertThat(v.kind()).isEqualTo(ViolationKind.UNSETTLED_SKIP);
+                    assertThat(v.publisher()).isEqualTo("pubB");
+                    assertThat(v.blockNumber()).isEqualTo(10L);
+                });
     }
 
     @Test

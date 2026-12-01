@@ -40,6 +40,9 @@ final class PublishContractChecker {
         NON_MONOTONIC_ACK,
         /// `ResendBlock(b)` requested a block already covered by a prior acknowledgement.
         RESEND_OF_ACKNOWLEDGED_BLOCK,
+        /// `ResendBlock(b)` was sent without a prior `SkipBlock(b)` for an unacknowledged block
+        /// on that connection (`block_stream_publish_service.proto` lines 345-346).
+        UNSOLICITED_RESEND,
         /// A healthy, connected publisher that received `SkipBlock(b)` received neither a
         /// covering `BlockAcknowledgement(>= b)` nor a permitted `ResendBlock(b)` by trace end.
         UNSETTLED_SKIP,
@@ -53,7 +56,8 @@ final class PublishContractChecker {
         /// `EndOfStream(BAD_BLOCK_PROOF)` terminated a publisher that did not supply the latest
         /// completed copy of the failed block.
         WRONG_SUPPLIER_TERMINATED,
-        /// `SkipBlock(b)` did not match any block header offered by that publisher.
+        /// `SkipBlock(b)` did not match the most recent `BlockHeader` offered by that publisher
+        /// (`block_stream_publish_service.proto` lines 331-332).
         SKIP_BLOCK_MISMATCH,
         /// A publisher expected to remain clean and connected was terminated with `EndOfStream`
         /// (for example `EndOfStream(ERROR)` replacing a required covering ACK).
@@ -110,9 +114,11 @@ final class PublishContractChecker {
         boolean endedWithEndOfStream;
         Code endOfStreamCode;
         long highestAckObserved;
+        long mostRecentOfferedHeader = -1L;
         final Set<Long> offeredHeaders = new LinkedHashSet<>();
         final Set<Long> completedBlocks = new LinkedHashSet<>();
         final Set<Long> pendingResendRequests = new LinkedHashSet<>();
+        final Set<Long> skippedUnackedBlocks = new LinkedHashSet<>();
         final Map<Long, Integer> unsettledSkips = new LinkedHashMap<>();
         final List<ObservedReply> replies = new ArrayList<>();
         boolean sawSkip;
@@ -274,6 +280,7 @@ final class PublishContractChecker {
     void recordHeaderOffered(final long connectionId, final long blockNumber, final boolean headerAccepted) {
         final ConnectionRecord conn = connections.get(connectionId);
         if (conn != null) {
+            conn.mostRecentOfferedHeader = blockNumber;
             conn.offeredHeaders.add(blockNumber);
             if (headerAccepted && conn.pendingResendRequests.remove(blockNumber)) {
                 activeResendByBlock.put(blockNumber, new ResendAttempt(connectionId, highestCompletedTip));
@@ -415,12 +422,13 @@ final class PublishContractChecker {
 
         // 3. Covering ACK settles all pending SkipBlock(b) with b <= ackBlock.
         conn.unsettledSkips.entrySet().removeIf(entry -> entry.getKey() <= ackBlock);
+        conn.skippedUnackedBlocks.removeIf(b -> b <= ackBlock);
     }
 
     private void checkSkipBlock(
             final int stepIndex, final ConnectionRecord conn, final ObservedReply observed, final long skippedBlock) {
-        conn.sawSkip = true;
-        if (!conn.offeredHeaders.contains(skippedBlock)) {
+        // Proto lines 331-332: SkipBlock.block_number MUST match the most recently sent BlockHeader.
+        if (conn.mostRecentOfferedHeader != skippedBlock) {
             violations.add(new ContractViolation(
                     ViolationKind.SKIP_BLOCK_MISMATCH,
                     stepIndex,
@@ -428,19 +436,23 @@ final class PublishContractChecker {
                     conn.connectionId,
                     skippedBlock,
                     "unexpected " + observed.formatShort(),
-                    "SkipBlock(" + skippedBlock + ") does not match any header offered on conn " + conn.connectionId
-                            + " (offered=" + conn.offeredHeaders + ")"));
+                    "SkipBlock(" + skippedBlock + ") does not match most recent BlockHeader offered on conn "
+                            + conn.connectionId + " (mostRecentHeader=" + conn.mostRecentOfferedHeader
+                            + ", allOffered=" + conn.offeredHeaders + ")"));
+            return;
         }
+        conn.sawSkip = true;
         if (skippedBlock > conn.highestAckObserved) {
             conn.unsettledSkips.putIfAbsent(skippedBlock, stepIndex);
+            conn.skippedUnackedBlocks.add(skippedBlock);
         }
     }
 
     private void checkResendBlock(
             final int stepIndex, final ConnectionRecord conn, final ObservedReply observed, final long resendBlock) {
-        conn.sawResend = true;
         // Proto lines 347-348: SHALL NOT send ResendBlock for any block already acknowledged.
-        if (resendBlock <= globalHighestAckSent || resendBlock <= conn.highestAckObserved) {
+        final boolean alreadyAcked = resendBlock <= globalHighestAckSent || resendBlock <= conn.highestAckObserved;
+        if (alreadyAcked) {
             violations.add(new ContractViolation(
                     ViolationKind.RESEND_OF_ACKNOWLEDGED_BLOCK,
                     stepIndex,
@@ -452,9 +464,27 @@ final class PublishContractChecker {
                             + "(globalHighestAck=" + globalHighestAckSent
                             + ", connHighestAck=" + conn.highestAckObserved + ")"));
         }
-        // Permitted resend settles a previously skipped block on this connection.
-        conn.unsettledSkips.remove(resendBlock);
-        conn.pendingResendRequests.add(resendBlock);
+        // Proto lines 345-346: SHALL only be sent following a SkipBlock for an unacknowledged block.
+        final boolean hadPriorUnackedSkip =
+                conn.unsettledSkips.containsKey(resendBlock) || conn.skippedUnackedBlocks.contains(resendBlock);
+        if (!hadPriorUnackedSkip && !alreadyAcked) {
+            violations.add(new ContractViolation(
+                    ViolationKind.UNSOLICITED_RESEND,
+                    stepIndex,
+                    conn.publisher,
+                    conn.connectionId,
+                    resendBlock,
+                    "unexpected " + observed.formatShort(),
+                    "ResendBlock(" + resendBlock + ") sent to " + conn.publisher + " (conn=" + conn.connectionId
+                            + ") without a prior SkipBlock(" + resendBlock + ") for an unacknowledged block"));
+        }
+        // Only a permitted resend (unacknowledged and preceded by a skip) counts as valid
+        // skip-settlement evidence.
+        if (!alreadyAcked && hadPriorUnackedSkip) {
+            conn.sawResend = true;
+            conn.unsettledSkips.remove(resendBlock);
+            conn.pendingResendRequests.add(resendBlock);
+        }
     }
 
     private void checkEndOfStream(

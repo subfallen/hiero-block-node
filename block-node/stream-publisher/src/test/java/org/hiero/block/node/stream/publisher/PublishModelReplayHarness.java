@@ -5,7 +5,6 @@ import static org.hiero.block.node.stream.publisher.PublishApiUtility.endThisBlo
 
 import java.util.ArrayList;
 import java.util.HashMap;
-import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -59,27 +58,40 @@ final class PublishModelReplayHarness {
     private static final long FORWARD_TIMEOUT_MS = 3_000L;
 
     /// Messaging facility wrapper that gates the background `MessagingForwarderTask` one block at
-    /// a time, ensuring block `M` is only removed from `queueByBlockMap` and forwarded when the
-    /// trace executes `actForward(M)`.
-    private static final class GatedBlockMessagingFacility extends TestBlockMessagingFacility {
+    /// a time, scoping every permit to the current attempt generation so an abandoned worker from
+    /// an earlier attempt of block `M` can never forward stale data or consume a retry's permit
+    /// for the same block number `M`.
+    static final class GatedBlockMessagingFacility extends TestBlockMessagingFacility {
         private final ReentrantLock lock = new ReentrantLock();
         private final Condition gateChanged = lock.newCondition();
+        private long currentGeneration;
         private long permittedBlock = -1L;
+        private long permittedGeneration = -1L;
         private boolean permittedEndObserved;
         private boolean releasedForShutdown;
-        private final Set<Long> discardedOnReset = new HashSet<>();
+        private int parkedSenders;
 
         @Override
         public void sendBlockItems(final BlockItems blockItems) {
             final long blockNum = blockItems.blockNumber();
             lock.lock();
             try {
-                while (!releasedForShutdown
-                        && !discardedOnReset.contains(blockNum)
-                        && (permittedBlock != blockNum || permittedEndObserved)) {
-                    gateChanged.awaitUninterruptibly();
+                final long attemptGeneration = currentGeneration;
+                parkedSenders++;
+                gateChanged.signalAll();
+                try {
+                    while (!releasedForShutdown
+                            && attemptGeneration == currentGeneration
+                            && (permittedBlock != blockNum
+                                    || permittedGeneration != attemptGeneration
+                                    || permittedEndObserved)) {
+                        gateChanged.awaitUninterruptibly();
+                    }
+                } finally {
+                    parkedSenders--;
+                    gateChanged.signalAll();
                 }
-                if (releasedForShutdown || discardedOnReset.remove(blockNum)) {
+                if (releasedForShutdown || attemptGeneration != currentGeneration) {
                     return;
                 }
                 super.sendBlockItems(blockItems);
@@ -93,10 +105,12 @@ final class PublishModelReplayHarness {
         }
 
         boolean permitAndAwaitBlockEnd(final long blockNumber, final Runnable kickForwarder) {
+            final long permitGen;
             lock.lock();
             try {
-                discardedOnReset.remove(blockNumber);
+                permitGen = currentGeneration;
                 permittedBlock = blockNumber;
+                permittedGeneration = permitGen;
                 permittedEndObserved = false;
                 gateChanged.signalAll();
             } finally {
@@ -108,7 +122,7 @@ final class PublishModelReplayHarness {
             final long deadlineNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(FORWARD_TIMEOUT_MS);
             lock.lock();
             try {
-                while (!permittedEndObserved && !releasedForShutdown) {
+                while (!permittedEndObserved && !releasedForShutdown && currentGeneration == permitGen) {
                     final long remaining = deadlineNanos - System.nanoTime();
                     if (remaining <= 0L) {
                         return false;
@@ -122,16 +136,47 @@ final class PublishModelReplayHarness {
                 }
                 return permittedEndObserved;
             } finally {
-                permittedBlock = -1L;
+                if (permittedGeneration == permitGen) {
+                    permittedBlock = -1L;
+                    permittedGeneration = -1L;
+                }
                 lock.unlock();
             }
         }
 
-        void markDiscardedOnReset(final Set<Long> queuedBlocks) {
+        /// Advances the attempt generation so every sender currently parked in `sendBlockItems`
+        /// drops its stale batch upon wakeup and can never consume a subsequent retry's permit.
+        void abandonParkedAttempts() {
             lock.lock();
             try {
-                discardedOnReset.addAll(queuedBlocks);
+                currentGeneration++;
+                permittedBlock = -1L;
+                permittedGeneration = -1L;
+                permittedEndObserved = false;
                 gateChanged.signalAll();
+            } finally {
+                lock.unlock();
+            }
+        }
+
+        /// Deterministically waits until at least `expectedCount` senders are parked inside the gate.
+        boolean awaitParkedSenders(final int expectedCount, final long timeoutMs) {
+            final long deadlineNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs);
+            lock.lock();
+            try {
+                while (parkedSenders < expectedCount && !releasedForShutdown) {
+                    final long remaining = deadlineNanos - System.nanoTime();
+                    if (remaining <= 0L) {
+                        return false;
+                    }
+                    try {
+                        gateChanged.awaitNanos(remaining);
+                    } catch (final InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        return false;
+                    }
+                }
+                return parkedSenders >= expectedCount;
             } finally {
                 lock.unlock();
             }
@@ -236,7 +281,6 @@ final class PublishModelReplayHarness {
         final Map<String, LiveConnection> activeByPub = new LinkedHashMap<>();
         final List<LiveConnection> allConnections = new ArrayList<>();
         final Map<Long, TestBlock> blockCache = new HashMap<>();
-        final Set<Long> queuedBlocks = new HashSet<>();
 
         try {
             // Connect initial publishers in deterministic order (matching Quint init).
@@ -260,9 +304,6 @@ final class PublishModelReplayHarness {
                                     || kind == ResponseOneOfType.NODE_BEHIND_PUBLISHER
                                     || kind == ResponseOneOfType.END_STREAM;
                         });
-                        if (!rejectedOrSkipped) {
-                            queuedBlocks.add(step.blockNumber());
-                        }
                         checker.recordHeaderOffered(conn.connectionId(), step.blockNumber(), !rejectedOrSkipped);
                         checker.inspectReplies(step.index(), conn.connectionId(), newReplies);
                         drainAllOtherConnections(step.index(), conn.connectionId(), allConnections, checker);
@@ -291,7 +332,6 @@ final class PublishModelReplayHarness {
                                     "Timed out waiting for gated MessagingForwarderTask to forward block "
                                             + step.blockNumber());
                         } else {
-                            queuedBlocks.remove(step.blockNumber());
                             checker.recordBlockForwarded(step.index(), step.blockNumber());
                         }
                         drainAllConnections(step.index(), allConnections, checker);
@@ -305,8 +345,7 @@ final class PublishModelReplayHarness {
                     case "actVerifyFail" -> {
                         final FailureType failureType = mapFailureKind(step.kind());
                         if (failureType == FailureType.UNKNOWN_ERROR) {
-                            messagingFacility.markDiscardedOnReset(queuedBlocks);
-                            queuedBlocks.clear();
+                            messagingFacility.abandonParkedAttempts();
                         }
                         manager.handleVerification(new VerificationNotification(
                                 false,
@@ -326,8 +365,7 @@ final class PublishModelReplayHarness {
                         drainAllConnections(step.index(), allConnections, checker);
                     }
                     case "actPersistFail" -> {
-                        messagingFacility.markDiscardedOnReset(queuedBlocks);
-                        queuedBlocks.clear();
+                        messagingFacility.abandonParkedAttempts();
                         manager.handlePersisted(
                                 new PersistedNotification(step.blockNumber(), false, 0, BlockSource.PUBLISHER));
                         drainAllConnections(step.index(), allConnections, checker);

@@ -3,6 +3,7 @@ package org.hiero.block.node.stream.publisher;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import com.hedera.pbj.runtime.io.buffer.Bytes;
 import java.nio.file.Path;
 import java.util.List;
 import java.util.Map;
@@ -13,11 +14,14 @@ import org.hiero.block.api.PublishStreamResponse.EndOfStream;
 import org.hiero.block.api.PublishStreamResponse.EndOfStream.Code;
 import org.hiero.block.api.PublishStreamResponse.ResendBlock;
 import org.hiero.block.api.PublishStreamResponse.SkipBlock;
+import org.hiero.block.internal.BlockItemUnparsed;
+import org.hiero.block.node.spi.blockmessaging.BlockItems;
 import org.hiero.block.node.stream.publisher.PublishContractChecker.ForwardedEvent;
 import org.hiero.block.node.stream.publisher.PublishContractChecker.ReplayReport;
 import org.hiero.block.node.stream.publisher.PublishContractChecker.ViolationKind;
 import org.hiero.block.node.stream.publisher.PublishItfTrace.Step;
 import org.hiero.block.node.stream.publisher.PublishItfTrace.TraceMetadata;
+import org.hiero.block.node.stream.publisher.PublishModelReplayHarness.GatedBlockMessagingFacility;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
@@ -253,6 +257,164 @@ class PublishModelReplayTest {
                     .as(report.formatReport())
                     .isTrue();
         }
+
+        @Test
+        @DisplayName("rejects SkipBlock for an older header (9) after offering a newer header (10)")
+        void rejectsSkipForOlderHeader() {
+            final PublishContractChecker checker =
+                    new PublishContractChecker(TraceMetadata.handwritten("self-skip-older-header", 8L, 10L, 3));
+            checker.recordPublisherConnected(0L, "pubA");
+            checker.recordHeaderOffered(0L, 9L, true);
+            checker.recordHeaderOffered(0L, 10L, true);
+            // SkipBlock(9) does not match most recently offered header 10.
+            checker.inspectReplies(3, 0L, List.of(skipResponse(9L)));
+            checker.recordVerified(9L);
+            checker.recordVerified(10L);
+            checker.recordStored(9L);
+            checker.recordStored(10L);
+            checker.inspectReplies(4, 0L, List.of(ackResponse(10L)));
+
+            final ReplayReport report = checker.finish(Set.of("pubA"), Set.of(), true, true);
+            assertThat(report.passed()).isFalse();
+            assertThat(report.violations()).as(report.formatReport()).anySatisfy(v -> {
+                assertThat(v.kind()).isEqualTo(ViolationKind.SKIP_BLOCK_MISMATCH);
+                assertThat(v.stepIndex()).isEqualTo(3);
+                assertThat(v.blockNumber()).isEqualTo(9L);
+            });
+        }
+
+        @Test
+        @DisplayName("accepts SkipBlock matching the most recently offered header (10) followed by covering ACK")
+        void acceptsSkipForMostRecentHeaderFollowedByCoveringAck() {
+            final PublishContractChecker checker =
+                    new PublishContractChecker(TraceMetadata.handwritten("self-skip-latest-header", 8L, 10L, 3));
+            checker.recordPublisherConnected(0L, "pubA");
+            checker.recordHeaderOffered(0L, 9L, true);
+            checker.recordHeaderOffered(0L, 10L, false);
+            checker.inspectReplies(2, 0L, List.of(skipResponse(10L)));
+            checker.recordVerified(9L);
+            checker.recordVerified(10L);
+            checker.recordStored(9L);
+            checker.recordStored(10L);
+            checker.inspectReplies(3, 0L, List.of(ackResponse(10L)));
+
+            final ReplayReport report = checker.finish(Set.of("pubA"), Set.of(), true, true);
+            assertThat(report.passed()).as(report.formatReport()).isTrue();
+            assertThat(report.reachedSkip()).isTrue();
+        }
+
+        @Test
+        @DisplayName(
+                "rejects unsolicited ResendBlock(9) without a prior SkipBlock(9) and excludes it from skip settlement")
+        void rejectsUnsolicitedResendWithoutPriorSkip() {
+            final PublishContractChecker checker =
+                    new PublishContractChecker(TraceMetadata.handwritten("self-unsolicited-resend", 8L, 10L, 3));
+            checker.recordPublisherConnected(0L, "pubA");
+            checker.recordHeaderOffered(0L, 9L, true);
+            checker.recordBlockCompleted(0L, 9L);
+            // No publisher was told to skip 9, yet pubA receives ResendBlock(9).
+            checker.inspectReplies(2, 0L, List.of(resendResponse(9L)));
+            checker.recordVerified(9L);
+            checker.recordStored(9L);
+            checker.inspectReplies(3, 0L, List.of(ackResponse(9L)));
+
+            final ReplayReport report = checker.finish(Set.of("pubA"), Set.of(), true, true);
+            assertThat(report.passed()).isFalse();
+            assertThat(report.reachedResend())
+                    .as("unsolicited resend must be excluded from successful skip-settlement evidence")
+                    .isFalse();
+            assertThat(report.violations()).as(report.formatReport()).anySatisfy(v -> {
+                assertThat(v.kind()).isEqualTo(ViolationKind.UNSOLICITED_RESEND);
+                assertThat(v.stepIndex()).isEqualTo(2);
+                assertThat(v.blockNumber()).isEqualTo(9L);
+            });
+        }
+
+        @Test
+        @DisplayName("accepts ResendBlock(9) following a prior SkipBlock(9) before acknowledgement")
+        void acceptsResendFollowingPriorSkipBeforeAck() {
+            final PublishContractChecker checker =
+                    new PublishContractChecker(TraceMetadata.handwritten("self-skip-then-resend", 8L, 10L, 3));
+            checker.recordPublisherConnected(0L, "pubB");
+            checker.recordHeaderOffered(0L, 9L, false);
+            checker.inspectReplies(1, 0L, List.of(skipResponse(9L)));
+            checker.inspectReplies(2, 0L, List.of(resendResponse(9L)));
+            checker.recordHeaderOffered(0L, 9L, true);
+            checker.recordBlockCompleted(0L, 9L);
+            checker.recordVerified(9L);
+            checker.recordStored(9L);
+            checker.inspectReplies(3, 0L, List.of(ackResponse(9L)));
+
+            final ReplayReport report = checker.finish(Set.of("pubB"), Set.of(), true, true);
+            assertThat(report.passed()).as(report.formatReport()).isTrue();
+            assertThat(report.reachedSkip()).isTrue();
+            assertThat(report.reachedResend()).isTrue();
+        }
+    }
+
+    // =========================================================================
+    // 1b. Deterministic Forwarder Gate Tests Across Same-Number Retries
+    // =========================================================================
+
+    @Nested
+    @DisplayName("Forwarder gate same-number retry isolation tests")
+    class ForwarderGateTests {
+
+        @Test
+        @DisplayName("parked batch from an abandoned attempt cannot forward or consume a same-number retry's permit")
+        void parkedFirstAttemptCannotForwardOrConsumeRetryPermitForSameBlockNumber() throws InterruptedException {
+            for (int iteration = 0; iteration < 20; iteration++) {
+                final GatedBlockMessagingFacility gate = new GatedBlockMessagingFacility();
+                final Bytes stalePayload = Bytes.wrap("stale-attempt-1-iter-" + iteration);
+                final Bytes retryPayload = Bytes.wrap("retry-attempt-2-iter-" + iteration);
+                final BlockItems staleBatch = new BlockItems(
+                        List.of(BlockItemUnparsed.newBuilder()
+                                .blockHeader(stalePayload)
+                                .build()),
+                        9L,
+                        true,
+                        true);
+                final BlockItems retryBatch = new BlockItems(
+                        List.of(BlockItemUnparsed.newBuilder()
+                                .blockHeader(retryPayload)
+                                .build()),
+                        9L,
+                        true,
+                        true);
+
+                final Thread staleWorker = new Thread(() -> gate.sendBlockItems(staleBatch), "stale-worker");
+                staleWorker.start();
+                assertThat(gate.awaitParkedSenders(1, 3_000L))
+                        .as("stale worker must park inside gate before abandon (iter %d)", iteration)
+                        .isTrue();
+
+                // Abandon attempt 1 while staleWorker is parked on block 9.
+                gate.abandonParkedAttempts();
+
+                // Immediately open a permit for retry attempt 2 on the SAME block number (9).
+                final Thread retryWorker = new Thread(() -> gate.sendBlockItems(retryBatch), "retry-worker");
+                final boolean forwarded = gate.permitAndAwaitBlockEnd(9L, retryWorker::start);
+
+                staleWorker.join(3_000L);
+                retryWorker.join(3_000L);
+                gate.releaseForShutdown();
+
+                assertThat(staleWorker.isAlive()).isFalse();
+                assertThat(retryWorker.isAlive()).isFalse();
+                assertThat(forwarded)
+                        .as("retry attempt 2 must complete using its own permit (iter %d)", iteration)
+                        .isTrue();
+                assertThat(gate.getSentBlockItems())
+                        .as("only retry attempt 2's batch may cross the messaging boundary (iter %d)", iteration)
+                        .hasSize(1);
+                assertThat(gate.getSentBlockItems()
+                                .getFirst()
+                                .blockItems()
+                                .getFirst()
+                                .blockHeader())
+                        .isEqualTo(retryPayload);
+            }
+        }
     }
 
     // =========================================================================
@@ -354,11 +516,13 @@ class PublishModelReplayTest {
         }
 
         @Test
-        @DisplayName("continued traffic after CANCELLED verification emits ResendBlock(9) and settles the skip")
+        @DisplayName(
+                "separate handwritten continued-traffic example: completing block 11 emits ResendBlock(9) and settles SkipBlock(9)")
         void continuedTrafficAfterVerificationCancelledSettlesSkipWithResend() {
-            // Contrasts with the D4 quiescent-boundary characterization: when a healthy publisher
-            // continues streaming and completes block 11, endOfBlock(11) returns ResendBlock(9)
-            // and settles the earlier SkipBlock(9).
+            // Separate handwritten schedule (distinct from defect_d4_unsettled_skip.itf.json,
+            // where pubB skips 10 while 9 awaits resend): here pubB receives SkipBlock(9),
+            // block 9 fails with CANCELLED, and continuing traffic with block 11 causes
+            // endOfBlock(11) to emit ResendBlock(9) and settle pubB's skip with covering ACKs.
             final PublishItfTrace trace = new PublishItfTrace(
                     TraceMetadata.handwritten("continued-traffic-resend-settle", 8L, 11L, 3),
                     List.of(
